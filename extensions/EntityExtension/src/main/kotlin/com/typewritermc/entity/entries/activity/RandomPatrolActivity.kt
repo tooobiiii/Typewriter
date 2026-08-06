@@ -12,7 +12,6 @@ import com.typewritermc.core.utils.launch
 import com.typewritermc.core.utils.point.Position
 import com.typewritermc.core.utils.point.distanceSquared
 import com.typewritermc.engine.paper.entry.entity.*
-import com.typewritermc.engine.paper.entry.entries.EntityProperty
 import com.typewritermc.engine.paper.entry.entries.GenericEntityActivityEntry
 import com.typewritermc.engine.paper.logger
 import com.typewritermc.engine.paper.utils.firstWalkableLocationBelow
@@ -20,14 +19,11 @@ import com.typewritermc.engine.paper.utils.logErrorIfNull
 import com.typewritermc.engine.paper.utils.toBukkitLocation
 import com.typewritermc.roadnetwork.RoadNetwork
 import com.typewritermc.roadnetwork.RoadNetworkEntry
-import com.typewritermc.roadnetwork.RoadNetworkManager
 import com.typewritermc.roadnetwork.RoadNodeId
 import com.typewritermc.roadnetwork.gps.PointToPointGPS
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.koin.core.component.KoinComponent
-import org.koin.java.KoinJavaComponent
 import kotlin.time.Duration.Companion.seconds
 
 private const val MIN_MOVED_DISTANCE_SQUARED = 1.0
@@ -58,12 +54,10 @@ class RandomPatrolActivityEntry(
 }
 
 class RandomPatrolActivity(
-    private val roadNetwork: Ref<RoadNetworkEntry>,
+    override val roadNetwork: Ref<RoadNetworkEntry>,
     private val radiusSquared: Double,
     startLocation: PositionProperty,
-) : EntityActivity<ActivityContext>, KoinComponent {
-    private var network: RoadNetwork? = null
-    private var activity: EntityActivity<in ActivityContext> = IdleActivity(startLocation)
+) : RouteActivity(startLocation) {
     private val searchMutex = Mutex()
     private var searchJob: Job? = null
 
@@ -77,7 +71,7 @@ class RandomPatrolActivity(
 
     private var lastAttemptPosition: Position? = null
 
-    fun refreshActivity(context: ActivityContext, network: RoadNetwork): TickResult {
+    override fun refreshActivity(context: ActivityContext, network: RoadNetwork): TickResult {
         if (searchMutex.isLocked) return TickResult.CONSUMED
 
         val candidateNodes = network.nodes
@@ -112,37 +106,15 @@ class RandomPatrolActivity(
         return TickResult.CONSUMED
     }
 
-    override fun activate(context: ActivityContext, position: PositionProperty) {
-        searchJob?.cancel()
-        searchJob = null
-        activity.dispose()
-        activity = IdleActivity(position)
-        setup(context)
-    }
-
-    private fun setup(context: ActivityContext) {
-        network =
-            KoinJavaComponent.get<RoadNetworkManager>(RoadNetworkManager::class.java).getNetworkOrNull(roadNetwork)
-                ?: return
-
-        refreshActivity(context, network!!)
-    }
-
-    override fun tick(context: ActivityContext): TickResult {
-        if (network == null) {
-            setup(context)
-            return TickResult.CONSUMED
-        }
-
+    override fun tickRoute(context: ActivityContext, network: RoadNetwork): TickResult {
         if (searchMutex.isLocked) return TickResult.CONSUMED
+        return super.tickRoute(context, network)
+    }
 
-        val result = activity.tick(context)
-        if (result == TickResult.IGNORED) {
-            rememberAttempt()
-            return refreshActivity(context, network!!)
-        }
-
-        return TickResult.CONSUMED
+    override fun onChildCompleted(context: ActivityContext, network: RoadNetwork): TickResult {
+        // Only a route that was actually walked says anything about where the entity can get to.
+        if (activity is NavigationActivity) rememberAttempt()
+        return refreshActivity(context, network)
     }
 
     private fun rememberAttempt() {
@@ -161,18 +133,8 @@ class RandomPatrolActivity(
     override fun deactivate(context: ActivityContext) {
         searchJob?.cancel()
         searchJob = null
-        activity.deactivate(context)
+        super.deactivate(context)
     }
-
-    override fun dispose() {
-        activity.dispose()
-    }
-
-    override val currentPosition: PositionProperty
-        get() = activity.currentPosition
-
-    override val currentProperties: List<EntityProperty>
-        get() = activity.currentProperties
 
     private suspend fun findReachableNode(
         network: RoadNetwork,
@@ -220,9 +182,7 @@ class RandomPatrolActivity(
     }
 
     private fun setNavigationActivity(context: ActivityContext, gps: PointToPointGPS) {
-        activity.deactivate(context)
-        activity.dispose()
-        activity = NavigationActivity(gps, currentPosition).also { it.activate(context, currentPosition) }
+        replaceActivity(context, NavigationActivity(gps, currentPosition))
     }
 
     private fun setIdleFallbackActivity(
@@ -235,11 +195,7 @@ class RandomPatrolActivity(
             .randomOrNull()
             .logErrorIfNull("No reachable nodes found")
 
-        activity.deactivate(context)
-        activity.dispose()
         val newPosition = teleportNode?.position?.toProperty() ?: currentPosition
-        activity = IdleActivity(newPosition).also {
-            it.activate(context, newPosition)
-        }
+        replaceActivity(context, IdleActivity(newPosition), newPosition)
     }
 }

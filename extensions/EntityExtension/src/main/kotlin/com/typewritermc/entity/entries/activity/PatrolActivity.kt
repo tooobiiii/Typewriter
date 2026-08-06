@@ -5,13 +5,10 @@ import com.typewritermc.core.entries.Ref
 import com.typewritermc.core.entries.emptyRef
 import com.typewritermc.core.extension.annotations.Entry
 import com.typewritermc.engine.paper.entry.entity.*
-import com.typewritermc.engine.paper.entry.entries.EntityProperty
 import com.typewritermc.engine.paper.entry.entries.GenericEntityActivityEntry
 import com.typewritermc.engine.paper.utils.firstWalkableLocationBelow
 import com.typewritermc.roadnetwork.*
 import com.typewritermc.roadnetwork.gps.PointToPointGPS
-import org.koin.core.component.KoinComponent
-import org.koin.java.KoinJavaComponent
 
 
 @Entry("patrol_activity", "Moving around a set of locations", Colors.BLUE, "fa6-solid:route")
@@ -41,79 +38,38 @@ class PatrolActivityEntry(
 }
 
 class PatrolActivity(
-    private val roadNetwork: Ref<RoadNetworkEntry>,
+    override val roadNetwork: Ref<RoadNetworkEntry>,
     private val nodes: List<RoadNodeId>,
     startLocation: PositionProperty,
     private val nextNodeIndexFetcher: (List<RoadNodeId>, Int) -> Int,
-) : EntityActivity<ActivityContext>, KoinComponent {
-    private var network: RoadNetwork? = null
+) : RouteActivity(startLocation) {
     private var currentLocationIndex = 0
-    private var activity: EntityActivity<in ActivityContext> = IdleActivity(startLocation)
 
-    fun refreshActivity(context: ActivityContext, network: RoadNetwork) {
+    override fun refreshActivity(context: ActivityContext, network: RoadNetwork): TickResult {
         val targetNodeId = nodes.getOrNull(currentLocationIndex)
-            ?: return
+            ?: return TickResult.CONSUMED
         val targetNode = network.nodes.find { it.id == targetNodeId }
-            ?: return
+            ?: return TickResult.CONSUMED
 
-        activity.deactivate(context)
-        activity.dispose()
-        activity = NavigationActivity(
-            PointToPointGPS(
-                roadNetwork,
-                {
-                    val position = currentPosition.toPosition()
-                    position.firstWalkableLocationBelow() ?: position
-                }) {
-                targetNode.position
-            },
-            currentPosition
-        ).also {
-            it.activate(context, currentPosition)
-        }
-    }
-
-    override fun activate(context: ActivityContext, position: PositionProperty) {
-        activity.dispose()
-        activity = IdleActivity(position)
-        setup(context)
-    }
-
-    private fun setup(context: ActivityContext) {
-        network =
-            KoinJavaComponent.get<RoadNetworkManager>(RoadNetworkManager::class.java).getNetworkOrNull(roadNetwork)
-                ?: return
-
-        refreshActivity(context, network!!)
-    }
-
-
-    override fun tick(context: ActivityContext): TickResult {
-        if (network == null) {
-            setup(context)
-            return TickResult.CONSUMED
-        }
-
-        val result = activity.tick(context)
-        if (result == TickResult.IGNORED) {
-            currentLocationIndex = nextNodeIndexFetcher(nodes, currentLocationIndex)
-            refreshActivity(context, network!!)
-        }
-
+        replaceActivity(
+            context, NavigationActivity(
+                PointToPointGPS(
+                    roadNetwork,
+                    {
+                        val position = currentPosition.toPosition()
+                        position.firstWalkableLocationBelow() ?: position
+                    }) {
+                    targetNode.position
+                },
+                currentPosition
+            )
+        )
         return TickResult.CONSUMED
     }
 
-    override fun deactivate(context: ActivityContext) {
-        activity.deactivate(context)
+    override fun onChildCompleted(context: ActivityContext, network: RoadNetwork): TickResult {
+        currentLocationIndex = nextNodeIndexFetcher(nodes, currentLocationIndex)
+        refreshActivity(context, network)
+        return TickResult.CONSUMED
     }
-
-    override fun dispose() {
-        activity.dispose()
-    }
-
-    override val currentPosition: PositionProperty
-        get() = activity.currentPosition
-
-    override val currentProperties: List<EntityProperty>
-        get() = activity.currentProperties
 }

@@ -7,12 +7,10 @@ import com.typewritermc.core.extension.annotations.Entry
 import com.typewritermc.core.extension.annotations.Help
 import com.typewritermc.engine.paper.entry.entity.*
 import com.typewritermc.engine.paper.entry.entries.EntityActivityEntry
-import com.typewritermc.engine.paper.entry.entries.EntityProperty
 import com.typewritermc.engine.paper.entry.entries.GenericEntityActivityEntry
 import com.typewritermc.engine.paper.utils.firstWalkableLocationBelow
 import com.typewritermc.roadnetwork.*
 import com.typewritermc.roadnetwork.gps.PointToPointGPS
-import org.koin.java.KoinJavaComponent
 
 @Entry("path_activity", "Moving along a predefined path", Colors.BLUE, "material-symbols:conversion-path")
 /**
@@ -38,91 +36,51 @@ class PathActivityEntry(
 }
 
 private class PathActivity(
-    private val roadNetwork: Ref<RoadNetworkEntry>,
+    override val roadNetwork: Ref<RoadNetworkEntry>,
     private val nodes: List<RoadNodeId>,
     startLocation: PositionProperty,
     private val idleActivity: Ref<out EntityActivityEntry>,
-) : GenericEntityActivity {
-    private var network: RoadNetwork? = null
+) : RouteActivity(startLocation) {
     private var currentLocationIndex = 0
-    private var activity: EntityActivity<in ActivityContext> = IdleActivity(startLocation)
 
-    fun refreshActivity(context: ActivityContext, network: RoadNetwork) {
+    override fun refreshActivity(context: ActivityContext, network: RoadNetwork): TickResult {
         if (nodes.size <= currentLocationIndex) {
-            activity.deactivate(context)
-            activity.dispose()
-            activity = idleActivity.get()?.create(context, currentPosition) ?: IdleActivity(currentPosition)
-            activity.activate(context, currentPosition)
-            return
-        }
-
-        val targetNodeId = nodes.getOrNull(currentLocationIndex)
-            ?: return
-        val targetNode = network.nodes.find { it.id == targetNodeId }
-            ?: return
-
-        activity.deactivate(context)
-        activity.dispose()
-        activity = NavigationActivity(
-            PointToPointGPS(
-                roadNetwork,
-                {
-                    val position = currentPosition.toPosition()
-                    position.firstWalkableLocationBelow() ?: position
-                }) {
-                targetNode.position
-            },
-            currentPosition
-        ).also {
-            it.activate(context, currentPosition)
-        }
-    }
-
-    override fun activate(context: ActivityContext, position: PositionProperty) {
-        activity.dispose()
-        activity = IdleActivity(position)
-        setup(context)
-    }
-
-    private fun setup(context: ActivityContext) {
-        network =
-            KoinJavaComponent.get<RoadNetworkManager>(RoadNetworkManager::class.java).getNetworkOrNull(roadNetwork)
-                ?: return
-
-        refreshActivity(context, network!!)
-    }
-
-
-    override fun tick(context: ActivityContext): TickResult {
-        if (network == null) {
-            setup(context)
+            replaceActivity(
+                context,
+                idleActivity.get()?.create(context, currentPosition) ?: IdleActivity(currentPosition)
+            )
             return TickResult.CONSUMED
         }
 
-        val result = activity.tick(context)
-        if (result == TickResult.IGNORED) {
-            currentLocationIndex = (currentLocationIndex + 1)
-            refreshActivity(context, network!!)
-            // If we refreshed to nothing, we are done.
-            if (activity is IdleActivity) {
-                return TickResult.IGNORED
-            }
+        val targetNodeId = nodes.getOrNull(currentLocationIndex)
+            ?: return TickResult.CONSUMED
+        val targetNode = network.nodes.find { it.id == targetNodeId }
+            ?: return TickResult.CONSUMED
+
+        replaceActivity(
+            context, NavigationActivity(
+                PointToPointGPS(
+                    roadNetwork,
+                    {
+                        val position = currentPosition.toPosition()
+                        position.firstWalkableLocationBelow() ?: position
+                    }) {
+                    targetNode.position
+                },
+                currentPosition
+            )
+        )
+        return TickResult.CONSUMED
+    }
+
+    override fun onChildCompleted(context: ActivityContext, network: RoadNetwork): TickResult {
+        currentLocationIndex = (currentLocationIndex + 1)
+        refreshActivity(context, network)
+        // If we refreshed to nothing, we are done.
+        if (activity is IdleActivity) {
+            return TickResult.IGNORED
         }
 
         return TickResult.CONSUMED
     }
-
-    override fun deactivate(context: ActivityContext) {
-        activity.deactivate(context)
-    }
-
-    override fun dispose() {
-        activity.dispose()
-    }
-
-    override val currentPosition: PositionProperty
-        get() = activity.currentPosition
-
-    override val currentProperties: List<EntityProperty>
-        get() = activity.currentProperties
 }
