@@ -26,7 +26,6 @@ class PointToPointGPS(
     private val roadNetworkManager: RoadNetworkManager by inject()
     private var previousStart: Pair<RoadNode, List<RoadEdge>?>? = null
     private var previousEnd: Pair<RoadNode, List<RoadEdge>?>? = null
-    private var previousPath: List<RoadEdge> = emptyList()
 
     override suspend fun findPath(): Result<List<GPSEdge>> = Dispatchers.UntickedAsync.switchContext {
         var network = roadNetworkManager.getNetwork(roadNetwork)
@@ -61,13 +60,12 @@ class PointToPointGPS(
             network.nodes.firstOrNull { it.id == id }
                 ?: throw IllegalStateException("Could not find node $id in the network, possible nodes: ${network.nodes.map { it.id }}, edges: ${network.edges}, start: $startPair, end: $endPair")
         }
-        val path = findPath(nodes, network.edges, previousPath, startPair.first, endPair.first)
+        val path = findPath(nodes, network.edges, startPair.first, endPair.first)
         if (path.isFailure) {
             return@switchContext path.exceptionOrNull()?.let { failure(it) }
                 ?: failure("Could not find a path between $start and $end.")
         }
-        previousPath = path.getOrThrow()
-        ok(previousPath.map { edge ->
+        ok(path.getOrThrow().map { edge ->
             GPSEdge(
                 nodes[edge.start]!!.position,
                 nodes[edge.end]!!.position,
@@ -80,7 +78,6 @@ class PointToPointGPS(
     private fun findPath(
         nodes: ComputedMap<RoadNodeId, RoadNode>,
         edges: List<RoadEdge>,
-        previous: List<RoadEdge>,
         start: RoadNode,
         end: RoadNode,
     ): Result<List<RoadEdge>> {
@@ -102,18 +99,6 @@ class PointToPointGPS(
 
             visited[current.node] = VisitedNode(current.edge)
 
-            if (current.node.id > 0) {
-                val visitedEdge = previous.firstOrNull { it.start == current.node }
-                if (visitedEdge != null) {
-                    // We have come to a point where the previous path has already been
-                    // We can do a reverse search from the end to the start and we will likely skip a lot of intermediate nodes.
-                    val pathEdges = findEdges(visited, start.id, visitedEdge)
-                    val edgeIndex = previous.indexOf(visitedEdge)
-                    val path = pathEdges + previous.subList(edgeIndex + 1, previous.size)
-                    return findPathFromEnd(nodes, edges, path, start, end)
-                }
-            }
-
             for (edge in edges) {
                 if (edge.start != current.node) continue
                 if (visited.containsKey(edge.end)) continue
@@ -122,48 +107,6 @@ class PointToPointGPS(
                 val next = nodes[edge.end]
                     ?: throw IllegalStateException("Could not find node ${edge.end} in the network, possible nodes: ${nodes.keys}")
                 insertInspecting(end.position, startEndDistance, edge, next, current, inspecting)
-            }
-        }
-
-        return failure("Could not find a path between $start and $end during search. The network is not connected.")
-    }
-
-    private fun findPathFromEnd(
-        nodes: ComputedMap<RoadNodeId, RoadNode>,
-        edges: List<RoadEdge>,
-        path: List<RoadEdge>,
-        start: RoadNode,
-        end: RoadNode
-    ): Result<List<RoadEdge>> {
-        val startEndDistance = start.position.distanceSquared(end.position)
-        val visited = mutableMapOf<RoadNodeId, VisitedNode>()
-        val inspecting = PriorityQueue<InspectingNode>()
-        inspecting += InspectingNode(end.id, null, 0.0, distanceWeight(startEndDistance, end.position, start.position))
-
-        while (inspecting.isNotEmpty()) {
-            val current = inspecting.poll()
-            if (current.node == start.id) {
-                return ok(findEdgesReverse(visited, end.id, current.edge!!))
-            }
-
-            visited[current.node] = VisitedNode(current.edge)
-
-            if (current.node.id > 0) {
-                val visitedEdge = path.firstOrNull { it.end == current.node }
-                if (visitedEdge != null) {
-                    val pathEdges = findEdgesReverse(visited, end.id, visitedEdge)
-                    val edgeIndex = path.indexOf(visitedEdge)
-                    return ok(path.subList(0, edgeIndex) + pathEdges)
-                }
-            }
-
-            for (edge in edges) {
-                if (edge.end != current.node) continue
-                if (visited.containsKey(edge.start)) continue
-
-                val next = nodes[edge.start]
-                    ?: throw IllegalStateException("Could not find node ${edge.start} in the network, possible nodes: ${nodes.keys}")
-                insertInspecting(start.position, startEndDistance, edge, next, current, inspecting)
             }
         }
 
@@ -201,22 +144,6 @@ class PointToPointGPS(
         edges += current
         return edges.reversed()
     }
-
-    private fun findEdgesReverse(
-        visited: Map<RoadNodeId, VisitedNode>,
-        startId: RoadNodeId,
-        endEdge: RoadEdge
-    ): List<RoadEdge> {
-        val edges = mutableListOf<RoadEdge>()
-        var current = endEdge
-        while (current.end != startId) {
-            edges += current
-            current = visited[current.end]!!.edge!!
-        }
-        edges += current
-        return edges
-    }
-
 
     private suspend fun getOrCreateNode(
         nodes: List<RoadNode>,
