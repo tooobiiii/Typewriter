@@ -3,6 +3,7 @@ package com.typewritermc.entity.entries.activity
 import com.typewritermc.core.entries.Ref
 import com.typewritermc.core.utils.UntickedAsync
 import com.typewritermc.core.utils.launch
+import com.typewritermc.core.utils.point.Position
 import com.typewritermc.core.utils.point.Vector
 import com.typewritermc.core.utils.point.distanceSquared
 import com.typewritermc.core.utils.point.distanceSquaredWeightedY
@@ -25,6 +26,11 @@ import org.bukkit.util.BoundingBox
 import kotlin.math.*
 
 
+// A route survives a pause only while it still describes where the entity stands: at the spot it
+// stopped, or somewhere along the edge it was walking. Anything farther means something else moved
+// the entity, and a new search says better where it can go from there.
+private const val MAX_RESUME_DISTANCE_SQUARED = 1.0
+
 class NavigationActivity(
     private val gps: GPS,
     startPosition: PositionProperty,
@@ -36,9 +42,47 @@ class NavigationActivity(
         get() = state.position()
 
     override fun activate(context: ActivityContext, position: PositionProperty) {
+        val interrupted = interruptedEdge(position)
         state.dispose()
-        path = null
-        state = NavigationActivityTaskState.Searching(gps, position)
+
+        if (interrupted == null) {
+            path = null
+            state = NavigationActivityTaskState.Searching(gps, position)
+            return
+        }
+
+        state = travelState(context, interrupted, position)
+    }
+
+    private fun interruptedEdge(position: PositionProperty): GPSEdge? {
+        val edge = path?.firstOrNull() ?: return null
+        if (!isOnRoute(position, edge)) return null
+        return edge
+    }
+
+    // The walked path can bend around obstacles, so the spot the entity stopped at covers what the
+    // straight edge does not.
+    private fun isOnRoute(position: PositionProperty, edge: GPSEdge): Boolean {
+        val fromStop = position.distanceSquared(currentPosition)
+        if (fromStop != null && fromStop <= MAX_RESUME_DISTANCE_SQUARED) return true
+        val fromEdge = position.distanceSquaredToSegment(edge.start, edge.end)
+        return fromEdge != null && fromEdge <= MAX_RESUME_DISTANCE_SQUARED
+    }
+
+    private fun travelState(
+        context: ActivityContext,
+        edge: GPSEdge,
+        from: PositionProperty,
+    ): NavigationActivityTaskState = when {
+        edge.isFastTravel -> NavigationActivityTaskState.FastTravel(edge)
+        context.isViewed -> NavigationActivityTaskState.Walking(
+            gps.roadNetwork,
+            edge,
+            from,
+            speed = context.entityState.speed
+        )
+
+        else -> NavigationActivityTaskState.FakeNavigation(edge, from, speed = context.entityState.speed)
     }
 
     override fun tick(context: ActivityContext): TickResult {
@@ -52,17 +96,7 @@ class NavigationActivity(
 
             val currentEdge = remaining.firstOrNull() ?: return TickResult.IGNORED
 
-            state = when {
-                currentEdge.isFastTravel -> NavigationActivityTaskState.FastTravel(currentEdge)
-                context.isViewed -> NavigationActivityTaskState.Walking(
-                    gps.roadNetwork,
-                    currentEdge,
-                    currentPosition,
-                    speed = speed
-                )
-
-                else -> NavigationActivityTaskState.FakeNavigation(currentEdge, speed = speed)
-            }
+            state = travelState(context, currentEdge, currentPosition)
         }
 
         val state = state
@@ -87,6 +121,23 @@ class NavigationActivity(
     override fun dispose() {
         state.dispose()
     }
+}
+
+private fun PositionProperty.distanceSquaredToSegment(start: Position, end: Position): Double? {
+    if (world != start.world || world != end.world) return null
+
+    val dx = end.x - start.x
+    val dy = end.y - start.y
+    val dz = end.z - start.z
+    val lengthSquared = dx * dx + dy * dy + dz * dz
+    if (lengthSquared == 0.0) return distanceSquared(start)
+
+    val t = (((x - start.x) * dx + (y - start.y) * dy + (z - start.z) * dz) / lengthSquared)
+        .coerceIn(0.0, 1.0)
+    val px = start.x + t * dx - x
+    val py = start.y + t * dy - y
+    val pz = start.z + t * dz - z
+    return px * px + py * py + pz * pz
 }
 
 
